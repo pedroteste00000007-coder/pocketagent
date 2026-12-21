@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 
 data class SessionsUiState(
     val loading: Boolean = true,
+    val refreshing: Boolean = false,
     val sessions: List<SessionSummary> = emptyList(),
     val error: String? = null,
     val serverVersion: String? = null,
@@ -34,14 +35,18 @@ class SessionsViewModel(
 
     private var loadJob: Job? = null
 
-    init {
-        load()
-    }
-
+    // Loading is driven by ON_RESUME in SessionsScreen so that the first entry
+    // and every return (from Settings or from a chat) run a single load.
     fun load() {
         if (loadJob?.isActive == true) return
         loadJob = viewModelScope.launch {
-            _state.update { it.copy(loading = it.sessions.isEmpty(), error = null) }
+            _state.update {
+                it.copy(
+                    loading = it.sessions.isEmpty(),
+                    refreshing = it.sessions.isNotEmpty(),
+                    error = null,
+                )
+            }
             try {
                 val config = settings.current()
                 check(config.isConfigured) { "Servidor não configurado. Toque na engrenagem." }
@@ -50,6 +55,7 @@ class SessionsViewModel(
                 _state.update {
                     it.copy(
                         loading = false,
+                        refreshing = false,
                         sessions = sessions,
                         serverVersion = info.version,
                         error = null,
@@ -58,7 +64,9 @@ class SessionsViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                _state.update { it.copy(loading = false, error = t.friendlyMessage()) }
+                _state.update {
+                    it.copy(loading = false, refreshing = false, error = t.friendlyMessage())
+                }
             }
         }
     }

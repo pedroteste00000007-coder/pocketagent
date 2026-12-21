@@ -20,17 +20,21 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -47,8 +51,13 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.pocketagent.app.ui.rememberAppContainer
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ConnectScreen(onConnected: () -> Unit) {
+fun ConnectScreen(
+    showBack: Boolean,
+    onBack: () -> Unit,
+    onConnected: () -> Unit,
+) {
     val container = rememberAppContainer()
     val vm: ConnectViewModel = viewModel(
         factory = viewModelFactory {
@@ -64,7 +73,24 @@ fun ConnectScreen(onConnected: () -> Unit) {
         }
     }
 
-    Scaffold(contentWindowInsets = WindowInsets.safeDrawing) { padding ->
+    Scaffold(
+        contentWindowInsets = WindowInsets.safeDrawing,
+        topBar = {
+            if (showBack) {
+                TopAppBar(
+                    title = { Text("Configurações") },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Voltar",
+                            )
+                        }
+                    },
+                )
+            }
+        },
+    ) { padding ->
         Column(
             modifier = Modifier
                 .padding(padding)
@@ -130,11 +156,11 @@ fun ConnectScreen(onConnected: () -> Unit) {
             Spacer(Modifier.height(20.dp))
             Button(
                 onClick = vm::connect,
-                enabled = !state.testing,
+                enabled = !state.connecting && !state.testing,
                 modifier = Modifier.fillMaxWidth().height(52.dp),
                 shape = RoundedCornerShape(14.dp),
             ) {
-                if (state.testing) {
+                if (state.connecting) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(20.dp),
                         strokeWidth = 2.dp,
@@ -143,6 +169,21 @@ fun ConnectScreen(onConnected: () -> Unit) {
                 } else {
                     Text("Conectar", style = MaterialTheme.typography.titleSmall)
                 }
+            }
+
+            Spacer(Modifier.height(4.dp))
+            TextButton(
+                onClick = vm::testConnection,
+                enabled = !state.connecting && !state.testing,
+            ) {
+                if (state.testing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(if (state.testing) "Testando…" else "Testar conexão")
             }
 
             if (state.error != null) {
@@ -170,7 +211,10 @@ fun ConnectScreen(onConnected: () -> Unit) {
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text("Conectado — opencode ${info.version}", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Conexão OK — opencode ${info.version}",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
                         }
                         info.urls.take(3).forEach { url ->
                             Text(
@@ -201,7 +245,7 @@ fun ConnectScreen(onConnected: () -> Unit) {
                 ) {
                     Text("No Termux", style = MaterialTheme.typography.labelLarge)
                     Text(
-                        "opencode serve --port 4096",
+                        "opencode serve --hostname 0.0.0.0 --port 4096",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

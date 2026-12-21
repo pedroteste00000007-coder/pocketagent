@@ -37,6 +37,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -137,26 +138,32 @@ fun SessionsScreen(
                     onDismiss = vm::clearError,
                 )
             }
-            when {
-                state.loading && state.sessions.isEmpty() -> LoadingScreen()
-                state.sessions.isEmpty() && state.error == null -> EmptyState(
-                    icon = Icons.Rounded.Forum,
-                    title = "Nenhuma sessão ainda",
-                    message = "Crie uma sessão para começar a conversar com o agente.",
-                    modifier = Modifier.fillMaxSize(),
-                )
-                else -> LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(state.sessions, key = { it.id }) { session ->
-                        SessionRow(
-                            session = session,
-                            deleting = state.deletingId == session.id,
-                            onClick = { onOpenSession(session.id) },
-                            onDelete = { pendingDelete = session },
-                        )
+            PullToRefreshBox(
+                isRefreshing = state.refreshing,
+                onRefresh = vm::load,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            ) {
+                when {
+                    state.loading && state.sessions.isEmpty() -> LoadingScreen()
+                    state.sessions.isEmpty() && state.error == null -> EmptyState(
+                        icon = Icons.Rounded.Forum,
+                        title = "Nenhuma sessão ainda",
+                        message = "Crie uma sessão para começar a conversar com o agente.",
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    else -> LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(state.sessions, key = { it.id }) { session ->
+                            SessionRow(
+                                session = session,
+                                deleting = state.deletingId == session.id,
+                                onClick = { onOpenSession(session.id) },
+                                onDelete = { pendingDelete = session },
+                            )
+                        }
                     }
                 }
             }

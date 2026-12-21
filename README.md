@@ -12,7 +12,7 @@ Cliente Android nativo para o agente de código **opencode** (API v2). Construí
   - cartões de ferramentas expansíveis com entrada, saída e erro;
 - Aprovação de permissões: **Permitir** (uma vez), **Sempre**, **Rejeitar**.
 - Interromper execução em andamento.
-- Reconexão automática do SSE com backoff (1s → 10s) e ressincronização das mensagens após cada execução.
+- Reconexão automática do SSE com backoff (1s → 10s), `Last-Event-ID` na retomada e pausa do stream quando o app vai para segundo plano.
 
 ## Requisitos
 
@@ -51,7 +51,7 @@ server password <senha-gerada>
 O repositório não inclui o Gradle wrapper; o workflow usa Gradle 8.9 via `gradle/actions/setup-gradle`.
 
 ```bash
-cd Larpcode
+cd pocketagent
 git init
 git add .
 git commit -m "PocketAgent MVP"
@@ -66,10 +66,12 @@ No GitHub:
 2. Baixe o artefato `pocketagent-debug` (contém `app-debug.apk`).
 3. Instale no celular (transferindo o APK ou via `adb install app-debug.apk`).
 
+Testes unitários e lint rodam no mesmo workflow (`testDebugUnitTest` + `lintDebug`).
+
 Build manual (máquina com JDK 17 + Android SDK 35 + Gradle 8.9):
 
 ```bash
-gradle :app:assembleDebug
+gradle :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
 
 ## 3. Usando o app
@@ -139,6 +141,12 @@ app/src/main/java/dev/pocketagent/app/
 - `app/build.gradle.kts`: `namespace`, `applicationId`, `versionName`
 - `app/src/main/res/values/strings.xml`: `app_name`
 - Pacote Kotlin: renomeie `dev/pocketagent/app` e os `package`/imports (Android Studio: Refactor → Rename).
+
+## Segurança
+
+- O token/senha do servidor é guardado cifrado com AES/GCM por uma chave do Android Keystore (o DataStore só contém IV + texto cifrado). Valores antigos em texto puro são migrados na primeira leitura.
+- `android:allowBackup="false"`: os dados do app não saem no backup do Android.
+- O release usa `isMinifyEnabled` e `isShrinkResources`; o APK do CI é debug.
 
 ## Limitações do MVP / próximos passos
 

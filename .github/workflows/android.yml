@@ -42,6 +42,9 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Unit tests and lint
+        run: gradle :app:testDebugUnitTest :app:lintDebug --no-daemon --stacktrace
+
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
 

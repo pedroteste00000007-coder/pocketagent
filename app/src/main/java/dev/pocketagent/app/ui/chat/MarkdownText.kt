@@ -14,9 +14,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -24,7 +27,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,96 +45,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.text.selection.SelectionContainer
-
-private sealed interface MdBlock {
-    data class Code(val code: String, val language: String) : MdBlock
-    data class Heading(val level: Int, val text: String) : MdBlock
-    data class Bullets(val items: List<String>) : MdBlock
-    data class Paragraph(val text: String) : MdBlock
-    data class Quote(val text: String) : MdBlock
-}
-
-private val numberedPrefix = Regex("^\\d+[.)]\\s+")
-
-private fun isBullet(line: String): Boolean =
-    line.startsWith("- ") || line.startsWith("* ") || line.startsWith("+ ") ||
-        numberedPrefix.containsMatchIn(line)
-
-private fun parseBlocks(source: String): List<MdBlock> {
-    val blocks = mutableListOf<MdBlock>()
-    val paragraph = StringBuilder()
-
-    fun flushParagraph() {
-        val text = paragraph.toString().trim()
-        if (text.isNotEmpty()) blocks += MdBlock.Paragraph(text)
-        paragraph.setLength(0)
-    }
-
-    val lines = source.replace("\r\n", "\n").split('\n')
-    var i = 0
-    while (i < lines.size) {
-        val raw = lines[i]
-        val trimmed = raw.trimStart()
-        when {
-            trimmed.startsWith("```") -> {
-                flushParagraph()
-                val language = trimmed.removePrefix("```").trim()
-                val code = StringBuilder()
-                i++
-                while (i < lines.size && !lines[i].trimStart().startsWith("```")) {
-                    if (code.isNotEmpty()) code.append('\n')
-                    code.append(lines[i])
-                    i++
-                }
-                if (i < lines.size) i++
-                blocks += MdBlock.Code(code.toString(), language)
-            }
-
-            trimmed.isEmpty() -> {
-                flushParagraph()
-                i++
-            }
-
-            trimmed.startsWith("#") -> {
-                flushParagraph()
-                val level = trimmed.takeWhile { it == '#' }.length.coerceIn(1, 6)
-                val text = trimmed.drop(level).trim()
-                if (text.isNotEmpty()) blocks += MdBlock.Heading(level, text)
-                i++
-            }
-
-            isBullet(trimmed) -> {
-                flushParagraph()
-                val items = mutableListOf<String>()
-                while (i < lines.size && isBullet(lines[i].trimStart())) {
-                    val item = lines[i].trimStart()
-                    items += if (item.startsWith("- ") || item.startsWith("* ") || item.startsWith("+ ")) {
-                        item.drop(2).trim()
-                    } else {
-                        item
-                    }
-                    i++
-                }
-                blocks += MdBlock.Bullets(items)
-            }
-
-            trimmed.startsWith("> ") -> {
-                flushParagraph()
-                blocks += MdBlock.Quote(trimmed.removePrefix("> ").trim())
-                i++
-            }
-
-            else -> {
-                if (paragraph.isNotEmpty()) paragraph.append('\n')
-                paragraph.append(raw)
-                i++
-            }
-        }
-    }
-    flushParagraph()
-    return blocks
-}
+import kotlinx.coroutines.delay
 
 @Composable
 fun MarkdownText(text: String, modifier: Modifier = Modifier) {
@@ -148,19 +66,21 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                     },
                     fontWeight = FontWeight.SemiBold,
                 )
-                is MdBlock.Bullets -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                is MdBlock.ListBlock -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     block.items.forEach { item ->
                         Row {
                             Text(
-                                text = "•",
+                                text = item.marker ?: "•",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.widthIn(min = 18.dp),
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = inlineMarkdown(item),
+                                text = inlineMarkdown(item.text),
                                 style = MaterialTheme.typography.bodyMedium,
                                 lineHeight = 22.sp,
+                                modifier = Modifier.weight(1f),
                             )
                         }
                     }
@@ -196,59 +116,22 @@ private fun inlineMarkdown(text: String): AnnotatedString {
     val codeBackground = MaterialTheme.colorScheme.surfaceVariant
     return remember(text, codeColor, codeBackground) {
         buildAnnotatedString {
-            var i = 0
-            while (i < text.length) {
-                when {
-                    text.startsWith("`", i) -> {
-                        val end = text.indexOf('`', i + 1)
-                        if (end > i + 1) {
-                            withStyle(
-                                SpanStyle(
-                                    fontFamily = FontFamily.Monospace,
-                                    background = codeBackground,
-                                    color = codeColor,
-                                ),
-                            ) {
-                                append(text.substring(i + 1, end))
-                            }
-                            i = end + 1
-                        } else {
-                            append(text[i])
-                            i++
-                        }
-                    }
-
-                    text.startsWith("**", i) -> {
-                        val end = text.indexOf("**", i + 2)
-                        if (end > i + 2) {
-                            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                                append(text.substring(i + 2, end))
-                            }
-                            i = end + 2
-                        } else {
-                            append(text[i])
-                            i++
-                        }
-                    }
-
-                    text.startsWith("*", i) || text.startsWith("_", i) -> {
-                        val marker = text[i]
-                        val end = text.indexOf(marker, i + 1)
-                        if (end > i + 1) {
-                            withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                                append(text.substring(i + 1, end))
-                            }
-                            i = end + 1
-                        } else {
-                            append(text[i])
-                            i++
-                        }
-                    }
-
-                    else -> {
-                        append(text[i])
-                        i++
-                    }
+            parseInline(text).forEach { span ->
+                when (span) {
+                    is InlineSpan.Plain -> append(span.text)
+                    is InlineSpan.Code -> withStyle(
+                        SpanStyle(
+                            fontFamily = FontFamily.Monospace,
+                            background = codeBackground,
+                            color = codeColor,
+                        ),
+                    ) { append(span.text) }
+                    is InlineSpan.Bold -> withStyle(
+                        SpanStyle(fontWeight = FontWeight.Bold),
+                    ) { append(span.text) }
+                    is InlineSpan.Italic -> withStyle(
+                        SpanStyle(fontStyle = FontStyle.Italic),
+                    ) { append(span.text) }
                 }
             }
         }
@@ -261,6 +144,15 @@ private fun CodeBlock(code: String, language: String) {
     val shown = remember(code) {
         if (code.length > 8_000) code.take(8_000) + "\n…" else code
     }
+    var copied by remember(code) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_500)
+            copied = false
+        }
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
         shape = RoundedCornerShape(10.dp),
@@ -278,14 +170,21 @@ private fun CodeBlock(code: String, language: String) {
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(
-                    onClick = { clipboard.setText(AnnotatedString(code)) },
+                    onClick = {
+                        clipboard.setText(AnnotatedString(code))
+                        copied = true
+                    },
                     modifier = Modifier.size(32.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = "Copiar código",
+                        imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        contentDescription = if (copied) "Copiado" else "Copiar código",
                         modifier = Modifier.size(15.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = if (copied) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                     )
                 }
             }

@@ -1,6 +1,7 @@
 package dev.pocketagent.app.ui.chat
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -71,6 +72,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -100,8 +103,11 @@ fun ChatScreen(
         },
     )
     val state by vm.state.collectAsStateWithLifecycle()
-    var draft by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
+
+    // The stream only needs to run while the chat is actually visible.
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { vm.startEvents() }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { vm.stopEvents() }
 
     val contentSignature = remember(state.messages) {
         state.messages.size to state.messages.sumOf { message ->
@@ -124,9 +130,13 @@ fun ChatScreen(
     }
 
     LaunchedEffect(contentSignature) {
+        if (state.messages.isEmpty()) return@LaunchedEffect
         val lastIsUser = state.messages.lastOrNull()?.role == MessageRole.USER
-        if (state.messages.isNotEmpty() && (atBottom || lastIsUser)) {
+        if (atBottom || lastIsUser || state.sending) {
+            // scrollToItem aligns the TOP of a long streaming message; the extra
+            // scroll lands on the real end of the content.
             listState.scrollToItem(state.messages.lastIndex)
+            listState.scrollBy(Float.MAX_VALUE)
         }
     }
 
@@ -192,16 +202,10 @@ fun ChatScreen(
                     LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
                 }
                 ChatInputBar(
-                    value = draft,
-                    onValueChange = { draft = it },
+                    value = state.draft,
+                    onValueChange = vm::updateDraft,
                     enabled = !state.sending,
-                    onSend = {
-                        val text = draft.trim()
-                        if (text.isNotEmpty()) {
-                            vm.send(text)
-                            draft = ""
-                        }
-                    },
+                    onSend = vm::send,
                 )
             }
         },
@@ -268,7 +272,9 @@ private fun MessageItem(message: ChatMessage) {
         ) {
             message.parts.forEach { part ->
                 when (part) {
-                    is MessagePart.Text -> if (part.text.isNotBlank()) MarkdownText(part.text)
+                    is MessagePart.Text -> if (part.text.isNotBlank()) {
+                        SelectionContainer { MarkdownText(part.text) }
+                    }
                     is MessagePart.Reasoning -> if (part.text.isNotBlank()) ReasoningBlock(part.text)
                     is MessagePart.Tool -> ToolCard(part)
                 }

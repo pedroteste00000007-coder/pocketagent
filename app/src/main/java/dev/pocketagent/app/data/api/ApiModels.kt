@@ -179,7 +179,7 @@ fun parseMessage(node: JsonObject): ChatMessage? {
             id = id,
             role = MessageRole.ASSISTANT,
             created = created,
-            parts = (node["content"] as? JsonArray).orEmpty().mapNotNull(::parseAssistantPart),
+            parts = parseAssistantParts(node["content"] as? JsonArray),
             error = node.obj("error")?.str("message"),
         )
         "system", "synthetic" -> ChatMessage(
@@ -190,6 +190,27 @@ fun parseMessage(node: JsonObject): ChatMessage? {
         )
         else -> null
     }
+}
+
+/**
+ * SSE deltas address parts by a per-type ordinal, so the REST snapshot has to
+ * assign the same ordinals. Otherwise a reload gives every text part ordinal 0
+ * and the next delta lands in the first part.
+ */
+private fun parseAssistantParts(content: JsonArray?): List<MessagePart> {
+    if (content == null) return emptyList()
+    val parts = mutableListOf<MessagePart>()
+    var textOrdinal = 0
+    var reasoningOrdinal = 0
+    content.forEach { element ->
+        when (val part = parseAssistantPart(element)) {
+            null -> Unit
+            is MessagePart.Text -> parts += part.copy(ordinal = textOrdinal++)
+            is MessagePart.Reasoning -> parts += part.copy(ordinal = reasoningOrdinal++)
+            is MessagePart.Tool -> parts += part
+        }
+    }
+    return parts
 }
 
 private fun parseAssistantPart(element: JsonElement): MessagePart? {

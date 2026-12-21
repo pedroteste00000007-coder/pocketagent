@@ -19,6 +19,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 data class ConnectUiState(
     val url: String = "",
     val token: String = "",
+    val connecting: Boolean = false,
     val testing: Boolean = false,
     val info: ServerInfo? = null,
     val error: String? = null,
@@ -46,35 +47,45 @@ class ConnectViewModel(
     }
 
     fun setUrl(value: String) {
-        _state.update { it.copy(url = value, error = null) }
+        _state.update { it.copy(url = value, error = null, info = null) }
     }
 
     fun setToken(value: String) {
-        _state.update { it.copy(token = value, error = null) }
+        _state.update { it.copy(token = value, error = null, info = null) }
     }
 
     fun useLocalDefault() {
-        _state.update { it.copy(url = DEFAULT_BASE_URL, error = null) }
+        _state.update { it.copy(url = DEFAULT_BASE_URL, error = null, info = null) }
     }
 
     fun connect() {
         val current = _state.value
-        if (current.testing) return
-        val config = ServerConfig(current.url, current.token)
-        if (!config.isConfigured) {
-            _state.update { it.copy(error = "Informe a URL do servidor.") }
-            return
+        if (current.connecting || current.testing) return
+        val config = validated() ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(connecting = true, error = null, info = null) }
+            try {
+                api.info(config)
+                settings.save(config)
+                _state.update { it.copy(connecting = false, done = true) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _state.update { it.copy(connecting = false, error = t.friendlyMessage()) }
+            }
         }
-        if (config.normalizedBaseUrl.toHttpUrlOrNull() == null) {
-            _state.update { it.copy(error = "URL inválida. Exemplo: http://127.0.0.1:4096") }
-            return
-        }
+    }
+
+    /** Checks the server without saving the settings. */
+    fun testConnection() {
+        val current = _state.value
+        if (current.connecting || current.testing) return
+        val config = validated() ?: return
         viewModelScope.launch {
             _state.update { it.copy(testing = true, error = null, info = null) }
             try {
                 val info = api.info(config)
-                settings.save(config)
-                _state.update { it.copy(testing = false, info = info, done = true) }
+                _state.update { it.copy(testing = false, info = info) }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -85,5 +96,19 @@ class ConnectViewModel(
 
     fun consumeDone() {
         _state.update { it.copy(done = false) }
+    }
+
+    private fun validated(): ServerConfig? {
+        val current = _state.value
+        val config = ServerConfig(current.url, current.token)
+        if (!config.isConfigured) {
+            _state.update { it.copy(error = "Informe a URL do servidor.") }
+            return null
+        }
+        if (config.normalizedBaseUrl.toHttpUrlOrNull() == null) {
+            _state.update { it.copy(error = "URL inválida. Exemplo: http://127.0.0.1:4096") }
+            return null
+        }
+        return config
     }
 }
