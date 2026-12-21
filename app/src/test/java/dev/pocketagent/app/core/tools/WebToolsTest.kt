@@ -1,9 +1,8 @@
 package dev.pocketagent.app.core.tools
 
-import com.sun.net.httpserver.HttpServer
+import dev.pocketagent.app.TestHttpResponse
+import dev.pocketagent.app.TestHttpServer
 import dev.pocketagent.app.core.InMemoryMemoryStore
-import java.io.File
-import java.net.InetSocketAddress
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -23,7 +22,7 @@ class WebToolsTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
-    private lateinit var server: HttpServer
+    private lateinit var server: TestHttpServer
     private var receivedContentType: String? = null
     private var receivedBody: String = ""
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -31,21 +30,16 @@ class WebToolsTest {
 
     @Before
     fun setUp() {
-        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/echo") { exchange ->
-            receivedContentType = exchange.requestHeaders.getFirst("Content-Type")
-            receivedBody = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
-            val response = "ok:$receivedBody".toByteArray(Charsets.UTF_8)
-            exchange.responseHeaders.add("Content-Type", "text/plain; charset=utf-8")
-            exchange.sendResponseHeaders(200, response.size.toLong())
-            exchange.responseBody.use { it.write(response) }
+        server = TestHttpServer { request ->
+            receivedContentType = request.header("Content-Type")
+            receivedBody = request.body
+            TestHttpResponse(200, "ok:${request.body}", "text/plain; charset=utf-8")
         }
-        server.start()
     }
 
     @After
     fun tearDown() {
-        server.stop(0)
+        server.close()
     }
 
     private fun context(): ToolContext = ToolContext(
@@ -57,7 +51,7 @@ class WebToolsTest {
         json = json,
     )
 
-    private fun url(): String = "http://127.0.0.1:${server.address.port}/echo"
+    private fun url(): String = "${server.baseUrl}/echo"
 
     private fun args(headers: JsonObject?, body: String?): JsonObject = buildJsonObject {
         put("url", url())
