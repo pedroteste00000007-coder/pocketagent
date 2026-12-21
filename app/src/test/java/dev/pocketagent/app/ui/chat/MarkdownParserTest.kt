@@ -16,13 +16,13 @@ class MarkdownParserTest {
 
     @Test
     fun `unordered lists keep bullets`() {
-        val block = parseBlocks("- um\n- dois") as MdBlock.ListBlock
+        val block = parseBlocks("- um\n- dois").single() as MdBlock.ListBlock
         assertEquals(listOf(MdListItem(null, "um"), MdListItem(null, "dois")), block.items)
     }
 
     @Test
     fun `numbered lists keep their own markers`() {
-        val block = parseBlocks("1. primeiro\n2. segundo\n10. décimo") as MdBlock.ListBlock
+        val block = parseBlocks("1. primeiro\n2. segundo\n10. décimo").single() as MdBlock.ListBlock
         assertEquals(
             listOf(
                 MdListItem("1.", "primeiro"),
