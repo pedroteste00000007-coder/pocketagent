@@ -7,7 +7,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.decodeFromString
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.longOrNull
 
 const val DEFAULT_BASE_URL = "http://127.0.0.1:4096"
