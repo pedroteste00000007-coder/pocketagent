@@ -26,6 +26,9 @@ internal class InMemoryAgentStore(
     private val sessions = MutableStateFlow<Map<String, Session>>(emptyMap())
     private val messages = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
 
+    var partWrites = 0
+        private set
+
     override fun observeSessions(): Flow<List<Session>> =
         sessions.map { map -> map.values.sortedByDescending { it.updatedAt } }
 
@@ -91,6 +94,7 @@ internal class InMemoryAgentStore(
     }
 
     override suspend fun upsertPart(messageId: String, part: MessagePart) {
+        partWrites++
         messages.value = messages.value.mapValues { (_, list) ->
             list.map { message ->
                 if (message.id != messageId) return@map message

@@ -14,7 +14,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -26,7 +25,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.ResponseBody
 import okio.BufferedSource
 
 /**
@@ -96,7 +94,7 @@ class OpenAiCompatibleProvider(
         return builder.build()
     }
 
-    private fun buildPayload(config: AgentConfig, request: LlmRequest): JsonObject = buildJsonObject {
+    internal fun buildPayload(config: AgentConfig, request: LlmRequest): JsonObject = buildJsonObject {
         put("model", config.effectiveModel)
         put("stream", true)
         putJsonArray("messages") {
@@ -162,22 +160,27 @@ class OpenAiCompatibleProvider(
         }
     }
 
-    private fun readSse(source: BufferedSource, emit: (LlmEvent) -> Unit) {
+    internal fun readSse(source: BufferedSource, emit: (LlmEvent) -> Unit) {
         val pending = sortedMapOf<Int, ToolCallBuilder>()
-        while (true) {
-            val line = source.readUtf8Line() ?: break
-            if (!line.startsWith("data:")) continue
-            val data = line.removePrefix("data:").trim()
-            if (data.isEmpty()) continue
-            if (data == "[DONE]") break
-            val chunk = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+        var failed = false
+
+        source.forEachSseEvent { data ->
+            if (data == "[DONE]") {
+                return@forEachSseEvent false
+            }
+            val chunk = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull()
+            if (chunk == null) {
+                return@forEachSseEvent true
+            }
             val error = chunk["error"]
             if (error != null && error !is JsonNull) {
                 emit(LlmEvent.Error(errorText(error)))
-                return
+                failed = true
+                return@forEachSseEvent false
             }
-            val choices = chunk["choices"] as? JsonArray ?: continue
-            val delta = (choices.firstOrNull() as? JsonObject)?.get("delta") as? JsonObject ?: continue
+            val choices = chunk["choices"] as? JsonArray ?: return@forEachSseEvent true
+            val delta = (choices.firstOrNull() as? JsonObject)?.get("delta") as? JsonObject
+                ?: return@forEachSseEvent true
 
             val reasoning = delta.textOrNull("reasoning_content") ?: delta.textOrNull("reasoning")
             if (!reasoning.isNullOrEmpty()) emit(LlmEvent.ReasoningDelta(reasoning))
@@ -197,7 +200,10 @@ class OpenAiCompatibleProvider(
                 function?.textOrNull("name")?.takeIf { it.isNotBlank() }?.let { entry.name = it }
                 function?.textOrNull("arguments")?.let { entry.arguments.append(it) }
             }
+            true
         }
+        if (failed) return
+
         pending.values.forEachIndexed { position, entry ->
             if (entry.name.isNotBlank()) {
                 val id = entry.id.ifBlank { "call_${System.nanoTime()}_$position" }
@@ -214,7 +220,7 @@ class OpenAiCompatibleProvider(
     }
 
     /** Fallback for gateways that ignore `stream: true` and return one JSON body. */
-    private fun parseNonStreaming(body: String): List<LlmEvent> {
+    internal fun parseNonStreaming(body: String): List<LlmEvent> {
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
             ?: return listOf(LlmEvent.Error("Resposta inválida do provedor"))
         root["error"]?.let { if (it !is JsonNull) return listOf(LlmEvent.Error(errorText(it))) }

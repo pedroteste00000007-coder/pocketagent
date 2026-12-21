@@ -15,6 +15,7 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -109,24 +110,41 @@ class HttpRequestTool : AgentTool {
         val method = (args.optionalString("method") ?: "GET").trim().uppercase()
         if (method !in METHODS) throw ToolException("Método não suportado: $method")
         val headers = args.optionalObject("headers")
+        val headerPairs = headers?.entries?.map { (key, value) ->
+            val text = (value as? JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.contentOrNull
+                ?: throw ToolException("Header '$key' deve ser uma string.")
+            key to text
+        }.orEmpty()
+        val contentType = headerPairs
+            .firstOrNull { (key, _) -> key.equals("Content-Type", ignoreCase = true) }
+            ?.second
+        val bodyMediaType = if (contentType != null) {
+            contentType.toMediaTypeOrNull() ?: throw ToolException("Content-Type inválido: $contentType")
+        } else {
+            JSON_BODY_MEDIA_TYPE
+        }
         val bodyText = args.optionalString("body")
         val timeout = args.optionalInt("timeout_seconds")?.coerceIn(1, 60)
 
         val requestBody = when {
             bodyText != null && method != "GET" && method != "HEAD" ->
-                bodyText.toRequestBody(JSON_BODY_MEDIA_TYPE)
+                bodyText.toRequestBody(bodyMediaType)
 
-            method == "POST" || method == "PUT" || method == "PATCH" -> ByteArray(0).toRequestBody(null)
+            method == "POST" || method == "PUT" || method == "PATCH" ->
+                ByteArray(0).toRequestBody(bodyMediaType)
+
             else -> null
         }
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", WEB_USER_AGENT)
             .method(method, requestBody)
-        headers?.forEach { (key, value) ->
-            val text = (value as? JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.contentOrNull
-                ?: throw ToolException("Header '$key' deve ser uma string.")
-            builder.header(key, text)
+        headerPairs.forEach { (key, value) ->
+            // The body already carries the caller's Content-Type; re-adding it is harmless
+            // but only needed when there is no body to describe.
+            if (requestBody == null || !key.equals("Content-Type", ignoreCase = true)) {
+                builder.header(key, value)
+            }
         }
         val client = if (timeout != null) {
             context.httpClient.newBuilder().callTimeout(timeout.toLong(), TimeUnit.SECONDS).build()

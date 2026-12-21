@@ -17,6 +17,7 @@ internal class SecretCipher {
 
     private val keyStore: KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
 
+    @Synchronized
     private fun secretKey(): SecretKey {
         (keyStore.getKey(ALIAS, null) as? SecretKey)?.let { return it }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
@@ -33,14 +34,20 @@ internal class SecretCipher {
         return generator.generateKey()
     }
 
+    @Synchronized
     fun encrypt(plain: String): String {
         if (plain.isEmpty()) return ""
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
-        val payload = cipher.iv + cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-        return Base64.encodeToString(payload, Base64.NO_WRAP)
+        return try {
+            encryptWith(secretKey(), plain)
+        } catch (first: Exception) {
+            // A key can be invalidated/corrupted (Keystore reset, backup restore,
+            // lock-screen change). Drop the alias and generate a fresh key once.
+            resetKey()
+            encryptWith(secretKey(), plain)
+        }
     }
 
+    @Synchronized
     fun decrypt(stored: String): String {
         if (stored.isEmpty()) return ""
         return runCatching {
@@ -57,6 +64,17 @@ internal class SecretCipher {
                 Charsets.UTF_8,
             )
         }.getOrDefault("")
+    }
+
+    private fun encryptWith(key: SecretKey, plain: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val payload = cipher.iv + cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(payload, Base64.NO_WRAP)
+    }
+
+    private fun resetKey() {
+        runCatching { keyStore.deleteEntry(ALIAS) }
     }
 
     private companion object {

@@ -66,6 +66,7 @@ class AgentOrchestratorTest {
         responses: List<List<LlmEvent>>,
         extraTools: List<AgentTool> = emptyList(),
         scope: CoroutineScope,
+        maxContextChars: Int = AgentOrchestrator.DEFAULT_MAX_CONTEXT_CHARS,
     ) {
         val workspaceRoot: File = tempFolder.newFolder()
         val provider = ScriptedProvider(responses)
@@ -91,6 +92,7 @@ class AgentOrchestratorTest {
             permissions = permissions,
             scope = scope,
             json = json,
+            maxContextChars = maxContextChars,
         )
     }
 
@@ -367,5 +369,146 @@ class AgentOrchestratorTest {
         assertEquals("HTTP 401: chave inválida", messages.last().error)
         assertTrue(messages.last().parts.isEmpty())
         assertTrue(harness.orchestrator.runs.value.isEmpty())
+    }
+
+    @Test
+    fun `streaming batches part writes and persists the full text`() = runTest {
+        val deltas = List(80) { LlmEvent.TextDelta("x") }
+        val harness = Harness(
+            responses = listOf(deltas + LlmEvent.Done),
+            scope = backgroundScope,
+        )
+        val session = harness.store.createSession()
+
+        assertNull(harness.orchestrator.send(session.id, "várias partes"))
+        harness.orchestrator.awaitIdle(session.id)
+
+        val messages = harness.store.getMessages(session.id)
+        assertEquals("x".repeat(80), messages.last().plainText)
+        assertTrue("partWrites=${harness.store.partWrites}", harness.store.partWrites in 1 until 80)
+    }
+
+    @Test
+    fun `streamed text is flushed before a tool call part is stored`() = runTest {
+        val harness = Harness(
+            responses = listOf(
+                listOf(
+                    LlmEvent.TextDelta("Vou ler."),
+                    LlmEvent.ToolCall("call-f", "fs_read", """{"path":"a.txt"}"""),
+                    LlmEvent.Done,
+                ),
+                listOf(LlmEvent.TextDelta("Pronto."), LlmEvent.Done),
+            ),
+            scope = backgroundScope,
+        )
+        File(harness.workspaceRoot, "a.txt").writeText("conteúdo")
+        val session = harness.store.createSession()
+
+        assertNull(harness.orchestrator.send(session.id, "leia"))
+        harness.orchestrator.awaitIdle(session.id)
+
+        val assistant = harness.store.getMessages(session.id)[1]
+        assertEquals("Vou ler.", assistant.plainText)
+        assertEquals(ToolStatus.COMPLETED, assistant.parts.singleTool().status)
+        assertEquals("Pronto.", harness.store.getMessages(session.id).last().plainText)
+    }
+
+    @Test
+    fun `history replays tool calls with normalized JSON object arguments`() = runTest {
+        val harness = Harness(
+            responses = listOf(listOf(LlmEvent.TextDelta("ok"), LlmEvent.Done)),
+            scope = backgroundScope,
+        )
+        val session = harness.store.createSession()
+        val userId = harness.store.insertMessage(
+            sessionId = session.id,
+            role = MessageRole.USER,
+            error = null,
+            createdAt = 1,
+        )
+        harness.store.upsertPart(userId, MessagePart.Text("pergunta antiga", 0))
+        val assistantId = harness.store.insertMessage(
+            sessionId = session.id,
+            role = MessageRole.ASSISTANT,
+            error = null,
+            createdAt = 2,
+        )
+        harness.store.upsertPart(assistantId, MessagePart.Text("vou ler", 0))
+        harness.store.upsertPart(
+            assistantId,
+            MessagePart.Tool(
+                id = "call-bad",
+                name = "fs_read",
+                status = ToolStatus.COMPLETED,
+                input = "{isso não é json",
+                output = "resultado",
+            ),
+        )
+
+        assertNull(harness.orchestrator.send(session.id, "nova"))
+        harness.orchestrator.awaitIdle(session.id)
+
+        val request = harness.provider.requests.single()
+        val assistant = request.messages.first { it.role == LlmRole.ASSISTANT }
+        assertEquals("{}", assistant.toolCalls.single().arguments)
+        val tool = request.messages.first { it.role == LlmRole.TOOL }
+        assertEquals("call-bad", tool.toolCallId)
+        assertEquals("resultado", tool.text)
+        assertEquals("nova", request.messages.last().text)
+    }
+
+    @Test
+    fun `context budget drops old turns and clamps the surviving turn`() = runTest {
+        val budget = 600
+        val harness = Harness(
+            responses = listOf(
+                listOf(
+                    LlmEvent.ToolCall("call-big", "fs_read", """{"path":"grande.txt"}"""),
+                    LlmEvent.Done,
+                ),
+                listOf(LlmEvent.TextDelta("li tudo"), LlmEvent.Done),
+            ),
+            scope = backgroundScope,
+            maxContextChars = budget,
+        )
+        File(harness.workspaceRoot, "grande.txt").writeText("z".repeat(10_000))
+        val session = harness.store.createSession()
+        repeat(3) { index ->
+            val user = harness.store.insertMessage(
+                sessionId = session.id,
+                role = MessageRole.USER,
+                error = null,
+                createdAt = index * 2L,
+            )
+            harness.store.upsertPart(user, MessagePart.Text("pergunta $index " + "a".repeat(900), 0))
+            val assistant = harness.store.insertMessage(
+                sessionId = session.id,
+                role = MessageRole.ASSISTANT,
+                error = null,
+                createdAt = index * 2L + 1,
+            )
+            harness.store.upsertPart(assistant, MessagePart.Text("resposta $index " + "b".repeat(900), 0))
+        }
+
+        assertNull(harness.orchestrator.send(session.id, "leia grande.txt"))
+        harness.orchestrator.awaitIdle(session.id)
+
+        val requests = harness.provider.requests
+        assertEquals(2, requests.size)
+        val first = requests[0].messages
+        assertEquals(1, first.size)
+        assertEquals("leia grande.txt", first.single().text)
+
+        val second = requests[1].messages
+        val total = second.sumOf { message ->
+            message.text.length + message.toolCalls.sumOf { it.id.length + it.name.length + it.arguments.length } +
+                (message.toolName?.length ?: 0) + (message.toolCallId?.length ?: 0)
+        }
+        assertTrue("total=$total", total <= budget + 64)
+        val toolMessage = second.last()
+        assertEquals(LlmRole.TOOL, toolMessage.role)
+        assertEquals(budget, toolMessage.text.length)
+        val assistantCall = second.first { it.role == LlmRole.ASSISTANT }.toolCalls.single()
+        assertEquals("{}", assistantCall.arguments)
     }
 }

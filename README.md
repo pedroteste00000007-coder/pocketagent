@@ -6,18 +6,19 @@ Agente de IA nativo para Android, escrito em Kotlin + Jetpack Compose. Roda inte
 
 - **Provedores de LLM** com streaming (SSE) e tool calling:
   - OpenAI compatível (`/chat/completions`): OpenAI, OpenRouter, DeepSeek, Groq, Ollama, LM Studio e afins;
-  - Google Gemini (`streamGenerateContent`), incluindo partes de raciocínio (`thought`).
-- **Loop agêntico** (`AgentOrchestrator`): histórico da sessão + prompt de sistema + schemas das ferramentas → stream do modelo → gravação em tempo real de texto, raciocínio e ferramentas → execução das ferramentas → resultado devolvido ao modelo, até uma resposta final, erro, interrupção ou 16 rodadas.
+  - Google Gemini (`streamGenerateContent`), incluindo partes de raciocínio (`thought`), com remoção recursiva de `additionalProperties` dos schemas das ferramentas;
+  - Parser SSE compartilhado que junta múltiplas linhas `data:` até a linha vazia, dá flush no EOF e cai para resposta JSON non-streaming quando o `Content-Type` não é `text/event-stream`.
+- **Loop agêntico** (`AgentOrchestrator`): histórico da sessão + prompt de sistema + schemas das ferramentas → stream do modelo → gravação em tempo real (lotes de ~120 ms, com flush imediato em tool calls, erro, cancelamento e fim do turno) de texto, raciocínio e ferramentas → execução das ferramentas → resultado devolvido ao modelo, até uma resposta final, erro, interrupção ou 16 rodadas. O histórico reenvia `toolCalls[].arguments` sempre como objeto JSON válido e aplica um orçamento de contexto configurável (120 mil caracteres por padrão), descartando turnos antigos e truncando mensagens quando necessário.
 - **Permissões** por risco da ferramenta:
   - `LOW` (leitura): executa direto;
   - `WRITE`, `EXEC`, `DEVICE`: mostra cartão **Permitir** (uma vez), **Sempre** (grava em `always_permissions`) ou **Rejeitar**.
 - **Serviço em primeiro plano** (`AgentForegroundService`) durante execuções: notificação persistente com botão **Parar** e status de "aguardando permissão". Ao sair do app, a execução continua.
 - **Ferramentas modulares** (`ToolRegistry`):
   - arquivos restritos à pasta de trabalho: `fs_list`, `fs_read`, `fs_write`, `fs_edit`, `fs_search`, `fs_delete`;
-  - web: `web_fetch` (HTML limpo em texto, entidades decodificadas, limite de 2 MB) e `http_request` (GET/POST/PUT/PATCH/DELETE/HEAD, headers, corpo, timeout);
+  - web: `web_fetch` (HTML limpo em texto, entidades decodificadas, limite de 2 MB) e `http_request` (GET/POST/PUT/PATCH/DELETE/HEAD, headers, corpo, timeout, `Content-Type` do chamador respeitado sem diferenciar maiúsculas);
   - memória persistente: `memory_save`, `memory_list`, `memory_read`.
-- **Pasta de trabalho**: diretório interno do app por padrão, ou qualquer pasta escolhida via Storage Access Framework (SAF/DocumentFile). Caminhos absolutos e `..` são rejeitados.
-- **Interface**: lista de sessões local, chat com markdown (títulos, listas numeradas sem bullet duplicado, énfase, código inline e blocos com copiar), raciocínio recolhível, cartões de ferramenta expansíveis, auto-scroll em mensagens longas e tela de configurações.
+- **Pasta de trabalho**: diretório interno do app por padrão, ou qualquer pasta escolhida via Storage Access Framework (SAF/DocumentFile). Caminhos absolutos e `..` são rejeitados. A escrita via SAF resolve o MIME pela extensão do arquivo (sem forçar `text/plain` e sem renomear `.kt` para `.kt.txt`).
+- **Interface**: lista de sessões local, chat com markdown (títulos, listas numeradas sem bullet duplicado, énfase, código inline e blocos com copiar), raciocínio recolhível, cartões de ferramenta expansíveis, auto-scroll em mensagens longas e tela de configurações com mostrar/ocultar API key, botão **Testar** (ping mínimo ao provedor para validar URL, modelo e chave), lista para revogar permissões "Sempre" e lista para excluir memórias salvas.
 - **Segurança local**: API key cifrada com AES/GCM por chave do Android Keystore; `android:allowBackup="false"`; dados em Room (`pocketagent.db`).
 
 ## Requisitos
@@ -71,15 +72,17 @@ app/src/main/java/dev/pocketagent/app/
 │       └── MemoryTools.kt       memory_save, memory_list, memory_read
 ├── data/
 │   ├── AgentConfig.kt           provedores e regras de configuração
-│   ├── SecretCipher.kt          AES/GCM no Android Keystore
+│   ├── SecretCipher.kt          AES/GCM no Android Keystore (sincronizado, regenera a chave se falhar)
 │   ├── SettingsStore.kt         DataStore (provedor, URL, modelo, API key cifrada, pasta)
 │   ├── model/Models.kt          Session, ChatMessage, MessagePart, ToolStatus...
 │   ├── store/Stores.kt          AgentStore, MemoryStore, PermissionStore
 │   ├── db/                      Room: entidades, DAOs, AppDatabase, implementações
 │   └── llm/
 │       ├── LlmModels.kt         eventos, mensagens, LlmProvider/Factory
+│       ├── Sse.kt               parser SSE multi-linha com flush no EOF
 │       ├── OpenAiCompatibleProvider.kt  SSE + tool_calls + fallback JSON
 │       ├── GeminiProvider.kt           streamGenerateContent + functionCall
+│       ├── ProviderProbe.kt            ping mínimo para testar a configuração
 │       └── LlmProviderFactory.kt       fábrica de rede
 └── ui/
     ├── AppNav.kt                Navigation Compose (start em settings ou sessions)
@@ -93,13 +96,19 @@ app/src/test/java/dev/pocketagent/app/
 ├── core/TestSupport.kt          fakes em memória (store, memória, permissões, provedor)
 ├── core/agent/AgentOrchestratorTest.kt
 ├── core/tools/FsToolsTest.kt
+├── core/tools/WebToolsTest.kt
+├── data/llm/GeminiProviderTest.kt
+├── data/llm/OpenAiCompatibleProviderTest.kt
+├── data/llm/ProviderProbeTest.kt
 └── ui/chat/MarkdownParserTest.kt
 ```
 
 ## Testes
 
-- `AgentOrchestratorTest`: resposta em texto, ferramenta `LOW` sem permissão com replay do resultado, `WRITE` com Permissão uma vez/Sempre/Rejeitar, ferramenta desconhecida, `Parar` durante execução e durante espera de permissão, erro do provedor.
-- `FsToolsTest`: escrita/leitura/listagem paginada, append, edição única/ambígua/`replace_all`, busca recursiva ignorando `node_modules`, exclusão recursiva e rejeição de caminhos absolutos/`..`.
+- `AgentOrchestratorTest`: resposta em texto, ferramenta `LOW`, permissões, ferramenta desconhecida, `Parar`, erro do provedor, batching de gravação, flush antes de tool call, normalização de `arguments` e orçamento de contexto.
+- `FsToolsTest`: escrita/leitura/listagem paginada, append, edição, busca recursiva, exclusão e rejeição de caminhos absolutos/`..`.
+- `WebToolsTest`: `Content-Type` informado (inclusive minúsculo), fallback JSON e MIME inválido.
+- `GeminiProviderTest`, `OpenAiCompatibleProviderTest`, `ProviderProbeTest`: schemas de tools, SSE multi-linha/EOF, fallback non-streaming, erros do provedor e ping de teste.
 - `MarkdownParserTest`: títulos com `#` exigindo espaço, listas ordenadas sem bullet duplicado, `_` em snake_case, ênfase, código, aspas.
 
 ## Segurança e privacidade
@@ -113,6 +122,6 @@ app/src/test/java/dev/pocketagent/app/
 ## Limitações / próximos passos
 
 - Extensões previstas na arquitetura: `code_runtime` (execução de código/terminal) e `device_control` (controle do aparelho) entram como novos `ToolModule` registrados no `ToolRegistry`.
-- Ainda não há anexos, multimídia, múltiplas abas de conversa simultâneas na UI (o orquestrador já suporta runs por sessão) nem editor de memórias.
+- Ainda não há anexos, multimídia, múltiplas abas de conversa simultâneas na UI (o orquestrador já suporta runs por sessão) nem edição de memórias (apenas listar e excluir nas Configurações).
 - Markdown cobre o essencial; links não são clicáveis.
 - O `AgentForegroundService` usa `foregroundServiceType="dataSync"`; em Android 15+ o sistema limita execuções longas desse tipo.

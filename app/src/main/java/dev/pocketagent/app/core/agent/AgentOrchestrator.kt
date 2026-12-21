@@ -73,6 +73,7 @@ class AgentOrchestrator(
     private val clock: () -> Long = System::currentTimeMillis,
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val maxRounds: Int = DEFAULT_MAX_ROUNDS,
+    private val maxContextChars: Int = DEFAULT_MAX_CONTEXT_CHARS,
 ) {
 
     private val _runs = MutableStateFlow<Map<String, SessionRun>>(emptyMap())
@@ -241,6 +242,7 @@ class AgentOrchestrator(
             val toolCalls = mutableListOf<LlmToolCall>()
             val toolParts = LinkedHashMap<String, MessagePart.Tool>()
             var streamError: String? = null
+            val writer = StreamingWriter(store, assistantId, STREAM_FLUSH_INTERVAL_NS)
 
             try {
                 provider.stream(config, request).collect { event ->
@@ -248,16 +250,19 @@ class AgentOrchestrator(
                         is LlmEvent.TextDelta -> {
                             if (event.text.isEmpty()) return@collect
                             textBuffer.append(event.text)
-                            store.upsertPart(assistantId, MessagePart.Text(textBuffer.toString(), 0))
+                            writer.updateText(textBuffer.toString())
+                            writer.maybeFlush()
                         }
 
                         is LlmEvent.ReasoningDelta -> {
                             if (event.text.isEmpty()) return@collect
                             reasoningBuffer.append(event.text)
-                            store.upsertPart(assistantId, MessagePart.Reasoning(reasoningBuffer.toString(), 0))
+                            writer.updateReasoning(reasoningBuffer.toString())
+                            writer.maybeFlush()
                         }
 
                         is LlmEvent.ToolCall -> {
+                            writer.flush()
                             val call = LlmToolCall(
                                 id = event.id.ifBlank { "call_${newId()}" },
                                 name = event.name,
@@ -275,16 +280,20 @@ class AgentOrchestrator(
                         }
 
                         is LlmEvent.Error -> {
+                            writer.flush()
                             streamError = event.message
                             store.updateMessageError(assistantId, event.message)
                         }
 
-                        LlmEvent.Done -> Unit
+                        LlmEvent.Done -> writer.flush()
                     }
                 }
+                writer.flush()
             } catch (ce: CancellationException) {
+                withContext(NonCancellable) { runCatching { writer.flush() } }
                 throw ce
             } catch (t: Throwable) {
+                withContext(NonCancellable) { runCatching { writer.flush() } }
                 streamError = t.message?.takeIf { it.isNotBlank() }
                     ?: t::class.java.simpleName
                     ?: "Erro no provedor"
@@ -426,7 +435,7 @@ class AgentOrchestrator(
                         role = LlmRole.ASSISTANT,
                         text = text,
                         toolCalls = toolParts.map {
-                            LlmToolCall(id = it.id, name = it.name, arguments = it.input.ifBlank { "{}" })
+                            LlmToolCall(id = it.id, name = it.name, arguments = normalizeArguments(it.input))
                         },
                     )
                     toolParts.forEach { tool ->
@@ -449,7 +458,71 @@ class AgentOrchestrator(
         while (history.isNotEmpty() && history.first().role != LlmRole.USER) {
             history.removeAt(0)
         }
-        return history
+        return trimToBudget(history, maxContextChars)
+    }
+
+    /**
+     * Keeps the most recent user turns inside [budget] characters: first drops
+     * whole older turns (never splitting an assistant/tool pair), then clamps
+     * remaining message text, always preserving the newest message. Tool call
+     * arguments stay valid JSON objects (`{}` when they don't fit).
+     */
+    private fun trimToBudget(history: List<LlmMessage>, budget: Int): List<LlmMessage> {
+        if (history.isEmpty() || estimateChars(history) <= budget) return history
+        var current = history
+        while (estimateChars(current) > budget) {
+            val firstUser = current.indexOfFirst { it.role == LlmRole.USER }
+            if (firstUser < 0) break
+            val nextUser = (firstUser + 1 until current.size).firstOrNull { current[it].role == LlmRole.USER }
+                ?: break
+            current = current.subList(nextUser, current.size).toList()
+        }
+        if (estimateChars(current) <= budget) return current
+        return clampToBudget(current, budget)
+    }
+
+    private fun estimateChars(history: List<LlmMessage>): Int = history.sumOf { message ->
+        message.text.length +
+            message.toolCalls.sumOf { it.id.length + it.name.length + it.arguments.length } +
+            (message.toolName?.length ?: 0) +
+            (message.toolCallId?.length ?: 0)
+    }
+
+    private fun clampToBudget(history: List<LlmMessage>, budget: Int): List<LlmMessage> {
+        val result = arrayOfNulls<LlmMessage>(history.size)
+        var remaining = budget
+        for (index in history.indices.reversed()) {
+            val message = history[index]
+            val isNewest = index == history.lastIndex
+            val cap = if (isNewest) remaining else minOf(remaining, MAX_CONTEXT_MESSAGE_CHARS)
+            val text = if (cap <= 0) "" else clip(message.text, cap)
+            remaining = (remaining - text.length).coerceAtLeast(0)
+            val calls = message.toolCalls.map { call ->
+                val overhead = call.id.length + call.name.length
+                val args = if (call.arguments.length + overhead <= remaining) {
+                    remaining -= call.arguments.length + overhead
+                    call.arguments
+                } else {
+                    remaining = (remaining - overhead - 2).coerceAtLeast(0)
+                    "{}"
+                }
+                call.copy(arguments = args)
+            }
+            result[index] = message.copy(text = text, toolCalls = calls)
+        }
+        return result.filterNotNull()
+    }
+
+    private fun clip(text: String, cap: Int): String =
+        if (text.length <= cap) text else text.take(cap)
+
+    /** Guarantees the history only ever replays valid JSON-object arguments. */
+    private fun normalizeArguments(raw: String): String {
+        if (raw.isBlank()) return "{}"
+        return runCatching {
+            val element = json.parseToJsonElement(raw)
+            if (element is JsonObject) element.toString() else "{}"
+        }.getOrDefault("{}")
     }
 
     private fun parseArguments(raw: String): ParsedArgs {
@@ -489,8 +562,11 @@ class AgentOrchestrator(
     companion object {
         const val DEFAULT_MAX_ROUNDS = 16
         const val MAX_TOOL_OUTPUT_CHARS = 20_000
+        const val DEFAULT_MAX_CONTEXT_CHARS = 120_000
         const val INTERRUPTED_MESSAGE = "Interrompido pelo usuário"
         private const val TITLE_MAX_CHARS = 60
+        private const val MAX_CONTEXT_MESSAGE_CHARS = 8_000
+        private const val STREAM_FLUSH_INTERVAL_NS = 120_000_000L
 
         private val SYSTEM_PROMPT = """
 You are PocketAgent, an autonomous AI agent running natively on the user's Android device.
@@ -504,5 +580,47 @@ You work inside a configured workspace folder using the provided tools. Rules:
 - Keep final answers concise and report what you actually did, including tool errors that matter.
 - Use memory_save for durable facts or preferences the user asks you to remember.
 """.trimIndent()
+    }
+}
+
+/**
+ * Buffers streaming text and reasoning and persists them at most once per
+ * 120 ms; [flush] writes whatever is pending before tool calls, errors,
+ * cancellation or the end of the turn.
+ */
+private class StreamingWriter(
+    private val store: AgentStore,
+    private val messageId: String,
+    private val intervalNs: Long,
+) {
+    private var pendingText = ""
+    private var pendingReasoning = ""
+    private var persistedText = ""
+    private var persistedReasoning = ""
+    private var lastFlushNanos = 0L
+
+    fun updateText(value: String) {
+        pendingText = value
+    }
+
+    fun updateReasoning(value: String) {
+        pendingReasoning = value
+    }
+
+    suspend fun maybeFlush() {
+        if (System.nanoTime() - lastFlushNanos < intervalNs) return
+        flush()
+    }
+
+    suspend fun flush() {
+        if (pendingText != persistedText) {
+            store.upsertPart(messageId, MessagePart.Text(pendingText, 0))
+            persistedText = pendingText
+        }
+        if (pendingReasoning != persistedReasoning) {
+            store.upsertPart(messageId, MessagePart.Reasoning(pendingReasoning, 0))
+            persistedReasoning = pendingReasoning
+        }
+        lastFlushNanos = System.nanoTime()
     }
 }

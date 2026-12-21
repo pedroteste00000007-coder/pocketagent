@@ -2,6 +2,7 @@ package dev.pocketagent.app.core.tools
 
 import android.content.Context
 import android.net.Uri
+import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import dev.pocketagent.app.data.AgentConfig
 import java.io.ByteArrayOutputStream
@@ -233,7 +234,9 @@ class SafWorkspace(
         val existing = parent.findFile(name)
         if (existing != null && existing.isDirectory) throw ToolException("É uma pasta, não um arquivo: $path")
         val previous = if (append && existing != null) read(path) else ""
-        val document = existing ?: parent.createFile("text/plain", name)
+        // Never hard-code text/plain: SAF providers append ".txt" to names whose
+        // extension does not match the MIME, turning Main.kt into Main.kt.txt.
+        val document = existing ?: parent.createFile(mimeTypeFor(name), name)
             ?: throw ToolException("Não foi possível criar o arquivo: $path")
         val stream = resolver.openOutputStream(document.uri, "wt")
             ?: throw ToolException("Não foi possível escrever o arquivo: $path")
@@ -241,6 +244,13 @@ class SafWorkspace(
             output.write((previous + content).toByteArray(Charsets.UTF_8))
         }
         Unit
+    }
+
+    private fun mimeTypeFor(name: String): String {
+        val extension = name.substringAfterLast('.', "").lowercase()
+        if (extension.isEmpty()) return "application/octet-stream"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+            ?: "application/octet-stream"
     }
 
     override suspend fun delete(path: String, recursive: Boolean) = withContext(Dispatchers.IO) {

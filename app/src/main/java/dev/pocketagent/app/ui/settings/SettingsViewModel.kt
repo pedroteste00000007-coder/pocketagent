@@ -5,10 +5,16 @@ import androidx.lifecycle.viewModelScope
 import dev.pocketagent.app.data.AgentConfig
 import dev.pocketagent.app.data.LlmProviderType
 import dev.pocketagent.app.data.SettingsStore
+import dev.pocketagent.app.data.llm.ProviderProbe
+import dev.pocketagent.app.data.store.MemoryEntry
+import dev.pocketagent.app.data.store.MemoryStore
+import dev.pocketagent.app.data.store.PermissionStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -22,14 +28,26 @@ data class SettingsUiState(
     val loading: Boolean = true,
     val saving: Boolean = false,
     val switching: Boolean = false,
+    val testing: Boolean = false,
+    val testOk: Boolean? = null,
+    val testMessage: String? = null,
+    val alwaysPermissions: List<String> = emptyList(),
+    val memories: List<MemoryEntry> = emptyList(),
     val error: String? = null,
     val done: Boolean = false,
 )
 
-class SettingsViewModel(private val settings: SettingsStore) : ViewModel() {
+class SettingsViewModel(
+    private val settings: SettingsStore,
+    private val memoryStore: MemoryStore,
+    private val permissionStore: PermissionStore,
+    private val probe: ProviderProbe,
+) : ViewModel() {
 
     private val _state = MutableStateFlow(SettingsUiState())
     val state: StateFlow<SettingsUiState> = _state.asStateFlow()
+
+    private var testJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -54,19 +72,53 @@ class SettingsViewModel(private val settings: SettingsStore) : ViewModel() {
                 }
             }
         }
+        viewModelScope.launch {
+            permissionStore.observeAlwaysGranted()
+                .catch { t ->
+                    _state.update {
+                        it.copy(error = t.message ?: "Não foi possível carregar as permissões.")
+                    }
+                }
+                .collect { granted ->
+                    _state.update { it.copy(alwaysPermissions = granted.sorted()) }
+                }
+        }
+        viewModelScope.launch {
+            memoryStore.observeAll()
+                .catch { t ->
+                    _state.update {
+                        it.copy(error = t.message ?: "Não foi possível carregar as memórias.")
+                    }
+                }
+                .collect { entries ->
+                    _state.update { it.copy(memories = entries) }
+                }
+        }
     }
 
-    fun setApiKey(value: String) = _state.update { it.copy(apiKey = value, error = null) }
+    fun setApiKey(value: String) {
+        clearTestResult()
+        _state.update { it.copy(apiKey = value, error = null) }
+    }
 
-    fun setBaseUrl(value: String) = _state.update { it.copy(baseUrl = value, error = null) }
+    fun setBaseUrl(value: String) {
+        clearTestResult()
+        _state.update { it.copy(baseUrl = value, error = null) }
+    }
 
-    fun setModel(value: String) = _state.update { it.copy(model = value, error = null) }
+    fun setModel(value: String) {
+        clearTestResult()
+        _state.update { it.copy(model = value, error = null) }
+    }
 
-    fun setWorkspaceUri(uri: String?) = _state.update { it.copy(workspaceUri = uri.orEmpty(), error = null) }
+    fun setWorkspaceUri(uri: String?) {
+        _state.update { it.copy(workspaceUri = uri.orEmpty(), error = null) }
+    }
 
     fun selectProvider(type: LlmProviderType) {
         val current = _state.value
         if (type == current.provider || current.switching || current.saving) return
+        clearTestResult()
         viewModelScope.launch {
             _state.update { it.copy(switching = true, error = null) }
             try {
@@ -92,21 +144,56 @@ class SettingsViewModel(private val settings: SettingsStore) : ViewModel() {
 
     fun resetDefaults() {
         val type = _state.value.provider
+        clearTestResult()
         _state.update {
             it.copy(baseUrl = type.defaultBaseUrl, model = type.defaultModel, error = null)
         }
     }
 
+    fun test() {
+        val current = _state.value
+        if (current.testing || current.saving || current.switching || current.loading) return
+        val config = current.toConfig()
+        if (config.effectiveBaseUrl.toHttpUrlOrNull() == null) {
+            _state.update {
+                it.copy(
+                    testOk = false,
+                    testMessage = "URL base inválida. Exemplo: ${current.provider.defaultBaseUrl}",
+                )
+            }
+            return
+        }
+        if (!config.isConfigured) {
+            _state.update { it.copy(testOk = false, testMessage = "Informe a API key do provedor.") }
+            return
+        }
+        testJob?.cancel()
+        testJob = viewModelScope.launch {
+            _state.update { it.copy(testing = true, testOk = null, testMessage = null, error = null) }
+            try {
+                val result = probe.test(config)
+                _state.update {
+                    it.copy(testing = false, testOk = result.ok, testMessage = result.message)
+                }
+            } catch (ce: CancellationException) {
+                _state.update { it.copy(testing = false) }
+                throw ce
+            } catch (t: Throwable) {
+                _state.update {
+                    it.copy(
+                        testing = false,
+                        testOk = false,
+                        testMessage = t.message ?: "Não foi possível testar a conexão.",
+                    )
+                }
+            }
+        }
+    }
+
     fun save() {
         val current = _state.value
-        if (current.saving || current.switching || current.loading) return
-        val config = AgentConfig(
-            provider = current.provider,
-            apiKey = current.apiKey.trim(),
-            baseUrl = current.baseUrl.trim().ifBlank { current.provider.defaultBaseUrl },
-            model = current.model.trim().ifBlank { current.provider.defaultModel },
-            workspaceUri = current.workspaceUri.trim(),
-        )
+        if (current.saving || current.switching || current.testing || current.loading) return
+        val config = current.toConfig()
         if (config.effectiveBaseUrl.toHttpUrlOrNull() == null) {
             _state.update {
                 it.copy(error = "URL base inválida. Exemplo: ${current.provider.defaultBaseUrl}")
@@ -132,7 +219,49 @@ class SettingsViewModel(private val settings: SettingsStore) : ViewModel() {
         }
     }
 
+    fun revokePermission(toolName: String) {
+        viewModelScope.launch {
+            try {
+                permissionStore.revoke(toolName)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _state.update {
+                    it.copy(error = t.message ?: "Não foi possível revogar a permissão.")
+                }
+            }
+        }
+    }
+
+    fun deleteMemory(name: String) {
+        viewModelScope.launch {
+            try {
+                memoryStore.delete(name)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _state.update {
+                    it.copy(error = t.message ?: "Não foi possível apagar a memória.")
+                }
+            }
+        }
+    }
+
     fun consumeDone() = _state.update { it.copy(done = false) }
 
     fun clearError() = _state.update { it.copy(error = null) }
+
+    private fun clearTestResult() {
+        testJob?.cancel()
+        testJob = null
+        _state.update { it.copy(testOk = null, testMessage = null) }
+    }
 }
+
+private fun SettingsUiState.toConfig(): AgentConfig = AgentConfig(
+    provider = provider,
+    apiKey = apiKey.trim(),
+    baseUrl = baseUrl.trim().ifBlank { provider.defaultBaseUrl },
+    model = model.trim().ifBlank { provider.defaultModel },
+    workspaceUri = workspaceUri.trim(),
+)

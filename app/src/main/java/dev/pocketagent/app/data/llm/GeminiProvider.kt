@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -57,7 +58,12 @@ class GeminiProvider(
                         if (body == null) {
                             trySend(LlmEvent.Error("Resposta sem corpo"))
                         } else {
-                            readSse(body.source()) { event -> trySend(event) }
+                            val contentType = response.header("Content-Type").orEmpty()
+                            if (contentType.contains("text/event-stream", ignoreCase = true)) {
+                                readSse(body.source()) { event -> trySend(event) }
+                            } else {
+                                parseNonStreaming(body.string()).forEach { event -> trySend(event) }
+                            }
                         }
                     }
                 }
@@ -89,7 +95,7 @@ class GeminiProvider(
             .build()
     }
 
-    private fun buildPayload(request: LlmRequest): JsonObject = buildJsonObject {
+    internal fun buildPayload(request: LlmRequest): JsonObject = buildJsonObject {
         if (request.systemPrompt.isNotBlank()) {
             putJsonObject("systemInstruction") {
                 putJsonArray("parts") {
@@ -108,7 +114,8 @@ class GeminiProvider(
                             add(buildJsonObject {
                                 put("name", spec.name)
                                 put("description", spec.description)
-                                put("parameters", spec.parameters)
+                                // Gemini v1beta rejects additionalProperties inside parameters.
+                                put("parameters", sanitizeGeminiParameters(spec.parameters))
                             })
                         }
                     }
@@ -183,47 +190,105 @@ class GeminiProvider(
         return contents
     }
 
-    private fun readSse(source: BufferedSource, emit: (LlmEvent) -> Unit) {
+    internal fun readSse(source: BufferedSource, emit: (LlmEvent) -> Unit) {
         var callCounter = 0
-        while (true) {
-            val line = source.readUtf8Line() ?: break
-            if (!line.startsWith("data:")) continue
-            val data = line.removePrefix("data:").trim()
-            if (data.isEmpty() || data == "[DONE]") continue
-            val chunk = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+        var failed = false
+        source.forEachSseEvent { data ->
+            val chunk = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull()
+            if (chunk == null) {
+                return@forEachSseEvent true
+            }
             val error = chunk["error"]
             if (error != null && error !is JsonNull) {
                 emit(LlmEvent.Error(errorText(error)))
-                return
+                failed = true
+                return@forEachSseEvent false
             }
-            val candidates = chunk["candidates"] as? JsonArray ?: continue
-            val candidate = candidates.firstOrNull() as? JsonObject ?: continue
-            val content = candidate["content"] as? JsonObject ?: continue
-            val parts = content["parts"] as? JsonArray ?: continue
-            parts.forEach { element ->
-                val part = element as? JsonObject ?: return@forEach
-                val text = (part["text"] as? JsonPrimitive)?.contentOrNull
-                if (text != null) {
-                    if (text.isEmpty()) return@forEach
-                    val thought = (part["thought"] as? JsonPrimitive)?.booleanOrNull == true
-                    emit(if (thought) LlmEvent.ReasoningDelta(text) else LlmEvent.TextDelta(text))
-                    return@forEach
-                }
-                val function = part["functionCall"] as? JsonObject ?: return@forEach
-                val name = function.textOrNull("name").orEmpty()
-                if (name.isBlank()) return@forEach
-                val args = function["args"]?.let { element ->
-                    (element as? JsonObject)?.toString() ?: element.toString()
-                } ?: "{}"
-                emit(
-                    LlmEvent.ToolCall(
-                        id = "gemini_${callCounter++}_${System.nanoTime()}",
-                        name = name,
-                        arguments = args.ifBlank { "{}" },
-                    ),
-                )
-            }
+            callCounter = emitParts(chunk, emit, callCounter)
+            true
         }
-        emit(LlmEvent.Done)
+        if (!failed) emit(LlmEvent.Done)
     }
+
+    /**
+     * Handles gateways that ignore `alt=sse` and answer with a plain
+     * `generateContent` object or the non-SSE array of chunks.
+     */
+    internal fun parseNonStreaming(body: String): List<LlmEvent> {
+        val root = runCatching { json.parseToJsonElement(body) }.getOrNull()
+            ?: return listOf(LlmEvent.Error("Resposta inválida do provedor"))
+        val chunks = when (root) {
+            is JsonArray -> root.mapNotNull { it as? JsonObject }
+            is JsonObject -> listOf(root)
+            else -> emptyList()
+        }
+        if (chunks.isEmpty()) return listOf(LlmEvent.Error("Resposta inválida do provedor"))
+
+        val events = mutableListOf<LlmEvent>()
+        var callCounter = 0
+        for (chunk in chunks) {
+            val error = chunk["error"]
+            if (error != null && error !is JsonNull) {
+                events += LlmEvent.Error(errorText(error))
+                return events
+            }
+            callCounter = emitParts(chunk, { events += it }, callCounter)
+        }
+        if (events.none { it is LlmEvent.TextDelta || it is LlmEvent.ReasoningDelta || it is LlmEvent.ToolCall }) {
+            return listOf(LlmEvent.Error("Resposta sem conteúdo do provedor"))
+        }
+        events += LlmEvent.Done
+        return events
+    }
+
+    private fun emitParts(
+        chunk: JsonObject,
+        emit: (LlmEvent) -> Unit,
+        startCounter: Int,
+    ): Int {
+        var counter = startCounter
+        val candidates = chunk["candidates"] as? JsonArray ?: return counter
+        val candidate = candidates.firstOrNull() as? JsonObject ?: return counter
+        val content = candidate["content"] as? JsonObject ?: return counter
+        val parts = content["parts"] as? JsonArray ?: return counter
+        parts.forEach { element ->
+            val part = element as? JsonObject ?: return@forEach
+            val text = (part["text"] as? JsonPrimitive)?.contentOrNull
+            if (text != null) {
+                if (text.isEmpty()) return@forEach
+                val thought = (part["thought"] as? JsonPrimitive)?.booleanOrNull == true
+                emit(if (thought) LlmEvent.ReasoningDelta(text) else LlmEvent.TextDelta(text))
+                return@forEach
+            }
+            val function = part["functionCall"] as? JsonObject ?: return@forEach
+            val name = function.textOrNull("name").orEmpty()
+            if (name.isBlank()) return@forEach
+            val args = function["args"]?.let { value ->
+                (value as? JsonObject)?.toString() ?: value.toString()
+            } ?: "{}"
+            emit(
+                LlmEvent.ToolCall(
+                    id = "gemini_${counter++}_${System.nanoTime()}",
+                    name = name,
+                    arguments = args.ifBlank { "{}" },
+                ),
+            )
+        }
+        return counter
+    }
+}
+
+/**
+ * Gemini rejects JSON Schema keywords it doesn't implement; `additionalProperties`
+ * is the one that breaks tool declarations with HTTP 400. Removed recursively,
+ * including nested `properties`, `items`, `oneOf` and friends.
+ */
+internal fun sanitizeGeminiParameters(element: JsonElement): JsonElement = when (element) {
+    is JsonObject -> JsonObject(
+        element.entries
+            .filterNot { it.key == "additionalProperties" }
+            .associate { (key, value) -> key to sanitizeGeminiParameters(value) },
+    )
+    is JsonArray -> JsonArray(element.map(::sanitizeGeminiParameters))
+    else -> element
 }
