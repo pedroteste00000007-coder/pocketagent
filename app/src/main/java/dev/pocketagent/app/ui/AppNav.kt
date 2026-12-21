@@ -17,10 +17,10 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import dev.pocketagent.app.ui.chat.ChatScreen
-import dev.pocketagent.app.ui.connect.ConnectScreen
 import dev.pocketagent.app.ui.sessions.SessionsScreen
+import dev.pocketagent.app.ui.settings.SettingsScreen
 
-private const val CONNECT = "connect"
+private const val SETTINGS = "settings"
 private const val SESSIONS = "sessions"
 
 @Composable
@@ -30,7 +30,7 @@ fun AppNav() {
     var startDestination by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
-        startDestination = if (container.settings.current().isConfigured) SESSIONS else CONNECT
+        startDestination = if (container.settings.current().isConfigured) SESSIONS else SETTINGS
     }
 
     val start = startDestination
@@ -42,19 +42,19 @@ fun AppNav() {
     }
 
     NavHost(navController = navController, startDestination = start) {
-        composable(CONNECT) {
+        composable(SETTINGS) {
             val hasPrevious = navController.previousBackStackEntry != null
-            ConnectScreen(
+            SettingsScreen(
                 showBack = hasPrevious,
                 onBack = { navController.popBackStack() },
-                onConnected = {
+                onSaved = {
                     if (navController.previousBackStackEntry != null) {
                         // Opened from sessions: go back to the list instead of
                         // stacking a second copy of it.
                         navController.popBackStack()
                     } else {
                         navController.navigate(SESSIONS) {
-                            popUpTo(CONNECT) { inclusive = true }
+                            popUpTo(SETTINGS) { inclusive = true }
                             launchSingleTop = true
                         }
                     }
@@ -65,7 +65,7 @@ fun AppNav() {
             SessionsScreen(
                 onOpenSession = { id -> navController.navigate("chat/$id") },
                 onOpenSettings = {
-                    navController.navigate(CONNECT) { launchSingleTop = true }
+                    navController.navigate(SETTINGS) { launchSingleTop = true }
                 },
             )
         }

@@ -34,10 +34,9 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Pending
 import androidx.compose.material.icons.rounded.Psychology
-import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.Button
@@ -72,17 +71,18 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import dev.pocketagent.app.data.api.ChatMessage
-import dev.pocketagent.app.data.api.MessagePart
-import dev.pocketagent.app.data.api.MessageRole
-import dev.pocketagent.app.data.api.PermissionPrompt
-import dev.pocketagent.app.data.api.ToolStatus
+import dev.pocketagent.app.core.agent.PendingPermission
+import dev.pocketagent.app.core.agent.PermissionDecision
+import dev.pocketagent.app.core.agent.RunPhase
+import dev.pocketagent.app.core.tools.RiskLevel
+import dev.pocketagent.app.data.model.ChatMessage
+import dev.pocketagent.app.data.model.MessagePart
+import dev.pocketagent.app.data.model.MessageRole
+import dev.pocketagent.app.data.model.ToolStatus
 import dev.pocketagent.app.ui.common.EmptyState
 import dev.pocketagent.app.ui.common.ErrorBanner
 import dev.pocketagent.app.ui.common.LoadingScreen
@@ -99,26 +99,36 @@ fun ChatScreen(
     val vm: ChatViewModel = viewModel(
         key = "chat-$sessionId",
         factory = viewModelFactory {
-            initializer { ChatViewModel(container.api, container.settings, sessionId) }
+            initializer {
+                ChatViewModel(
+                    orchestrator = container.orchestrator,
+                    store = container.agentStore,
+                    sessionId = sessionId,
+                    appContext = container.appContext,
+                )
+            }
         },
     )
     val state by vm.state.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
 
-    // The stream only needs to run while the chat is actually visible.
-    LifecycleEventEffect(Lifecycle.Event.ON_START) { vm.startEvents() }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { vm.stopEvents() }
-
     val contentSignature = remember(state.messages) {
-        state.messages.size to state.messages.sumOf { message ->
-            message.parts.sumOf { part ->
-                when (part) {
+        var total = state.messages.size
+        for (message in state.messages) {
+            total += message.error?.length ?: 0
+            for (part in message.parts) {
+                total += when (part) {
                     is MessagePart.Text -> part.text.length
                     is MessagePart.Reasoning -> part.text.length
-                    is MessagePart.Tool -> part.input.length + (part.output?.length ?: 0)
+                    is MessagePart.Tool ->
+                        part.input.length +
+                            (part.output?.length ?: 0) +
+                            (part.error?.length ?: 0) +
+                            part.status.ordinal
                 }
             }
         }
+        state.messages.size to total
     }
 
     val atBottom by remember {
@@ -140,6 +150,13 @@ fun ChatScreen(
         }
     }
 
+    val statusText = when {
+        state.awaitingPermission -> "aguardando permissão"
+        state.busy && state.phase == RunPhase.TOOL -> "executando ferramenta…"
+        state.busy -> "pensando…"
+        else -> "pronto"
+    }
+
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
@@ -153,14 +170,10 @@ fun ChatScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            StatusDot(connected = state.connected)
+                            StatusDot(connected = state.busy && !state.awaitingPermission)
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = when {
-                                    state.busy -> "trabalhando…"
-                                    state.connected -> "conectado"
-                                    else -> "reconectando…"
-                                },
+                                text = statusText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -178,9 +191,6 @@ fun ChatScreen(
                             Icon(Icons.Rounded.StopCircle, contentDescription = "Parar")
                         }
                     }
-                    IconButton(onClick = vm::retry) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Atualizar")
-                    }
                 },
             )
         },
@@ -191,11 +201,11 @@ fun ChatScreen(
                     .navigationBarsPadding()
                     .imePadding(),
             ) {
-                state.permissions.forEach { prompt ->
+                state.permissions.forEach { pending ->
                     PermissionCard(
-                        prompt = prompt,
+                        pending = pending,
                         enabled = state.replyingPermissionId == null,
-                        onReply = { decision -> vm.replyPermission(prompt, decision) },
+                        onDecision = { decision -> vm.replyPermission(pending, decision) },
                     )
                 }
                 if (state.busy) {
@@ -204,7 +214,7 @@ fun ChatScreen(
                 ChatInputBar(
                     value = state.draft,
                     onValueChange = vm::updateDraft,
-                    enabled = !state.sending,
+                    enabled = state.inputEnabled,
                     onSend = vm::send,
                 )
             }
@@ -214,7 +224,6 @@ fun ChatScreen(
             state.error?.let { message ->
                 ErrorBanner(
                     message = message,
-                    onRetry = vm::retry,
                     onDismiss = vm::clearError,
                 )
             }
@@ -224,7 +233,7 @@ fun ChatScreen(
                     state.messages.isEmpty() -> EmptyState(
                         icon = Icons.Rounded.SmartToy,
                         title = "Pronto para começar",
-                        message = "Pergunte qualquer coisa. O agente pode ler arquivos, rodar comandos e pede permissão antes de agir.",
+                        message = "Pergunte qualquer coisa. O agente trabalha na pasta configurada e pede permissão antes de gravar arquivos ou acessar a rede.",
                         modifier = Modifier.fillMaxSize(),
                     )
                     else -> LazyColumn(
@@ -295,8 +304,6 @@ private fun MessageItem(message: ChatMessage) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-
-        MessageRole.OTHER -> Unit
     }
 }
 
@@ -395,12 +402,12 @@ private fun ToolCard(tool: MessagePart.Tool) {
                 if (tool.input.isNotBlank()) {
                     Spacer(Modifier.height(8.dp))
                     SectionLabel("Entrada")
-                    CodeSurface(tool.input)
+                    CodeSurface(tool.input, maxLines = 12)
                 }
                 if (!tool.output.isNullOrBlank()) {
                     Spacer(Modifier.height(10.dp))
                     SectionLabel("Saída")
-                    CodeSurface(tool.output)
+                    CodeSurface(tool.output, maxLines = 20)
                 }
                 tool.error?.let { error ->
                     Spacer(Modifier.height(8.dp))
@@ -425,9 +432,15 @@ private fun SectionLabel(text: String) {
 }
 
 @Composable
-private fun CodeSurface(text: String) {
-    val shown = remember(text) {
-        if (text.length > 6_000) text.take(6_000) + "\n…" else text
+private fun CodeSurface(text: String, maxLines: Int = 16) {
+    val shown = remember(text, maxLines) {
+        val lines = text.lines()
+        val lineClipped = if (lines.size > maxLines) {
+            lines.take(maxLines).joinToString("\n") + "\n…"
+        } else {
+            text
+        }
+        if (lineClipped.length > 6_000) lineClipped.take(6_000) + "\n…" else lineClipped
     }
     Surface(
         color = MaterialTheme.colorScheme.background,
@@ -462,11 +475,18 @@ private fun toolStatusLabel(status: ToolStatus): String = when (status) {
     ToolStatus.ERROR -> "erro"
 }
 
+private fun riskLabel(risk: RiskLevel): String = when (risk) {
+    RiskLevel.LOW -> "leitura"
+    RiskLevel.WRITE -> "grava dados"
+    RiskLevel.EXEC -> "executa comandos"
+    RiskLevel.DEVICE -> "controla o aparelho"
+}
+
 @Composable
 private fun PermissionCard(
-    prompt: PermissionPrompt,
+    pending: PendingPermission,
     enabled: Boolean,
-    onReply: (String) -> Unit,
+    onDecision: (PermissionDecision) -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -487,45 +507,34 @@ private fun PermissionCard(
                     style = MaterialTheme.typography.titleSmall,
                     modifier = Modifier.weight(1f),
                 )
+                Text(
+                    text = riskLabel(pending.riskLevel),
+                    style = MaterialTheme.typography.labelSmall,
+                )
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                text = prompt.action,
+                text = pending.toolName,
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
             )
-            prompt.resources.take(4).forEach { resource ->
-                Text(
-                    text = "• $resource",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (prompt.resources.size > 4) {
-                Text(
-                    text = "+ ${prompt.resources.size - 4} recurso(s)",
-                    style = MaterialTheme.typography.labelSmall,
-                )
-            }
-            prompt.message?.takeIf { it.isNotBlank() }?.let { message ->
+            if (pending.input.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
-                Text(text = message, style = MaterialTheme.typography.bodySmall)
+                CodeSurface(pending.input, maxLines = 6)
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = { onReply("reject") }, enabled = enabled) {
+                TextButton(onClick = { onDecision(PermissionDecision.REJECT) }, enabled = enabled) {
                     Text("Rejeitar")
                 }
-                TextButton(onClick = { onReply("always") }, enabled = enabled) {
+                TextButton(onClick = { onDecision(PermissionDecision.ALWAYS) }, enabled = enabled) {
                     Text("Sempre")
                 }
                 Button(
-                    onClick = { onReply("once") },
+                    onClick = { onDecision(PermissionDecision.ONCE) },
                     enabled = enabled,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 ) {
@@ -552,6 +561,7 @@ private fun ChatInputBar(
                 value = value,
                 onValueChange = onValueChange,
                 modifier = Modifier.weight(1f),
+                enabled = enabled,
                 placeholder = { Text("Mensagem para o agente…") },
                 maxLines = 6,
                 shape = RoundedCornerShape(22.dp),

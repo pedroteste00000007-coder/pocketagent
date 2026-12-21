@@ -6,7 +6,6 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import dev.pocketagent.app.data.api.ServerConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -18,62 +17,58 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
 class SettingsStore(context: Context) {
 
     private val appContext = context.applicationContext
-    private val cipher = TokenCipher()
+    private val cipher = SecretCipher()
 
     private object Keys {
-        val BASE_URL = stringPreferencesKey("base_url")
-        val TOKEN_ENCRYPTED = stringPreferencesKey("token_encrypted")
-        val TOKEN_LEGACY = stringPreferencesKey("token")
+        val PROVIDER = stringPreferencesKey("agent_provider")
+        val WORKSPACE = stringPreferencesKey("agent_workspace_uri")
+
+        fun apiKey(type: LlmProviderType) = stringPreferencesKey("agent_api_key_${type.id}")
+        fun baseUrl(type: LlmProviderType) = stringPreferencesKey("agent_base_url_${type.id}")
+        fun model(type: LlmProviderType) = stringPreferencesKey("agent_model_${type.id}")
     }
 
-    val config: Flow<ServerConfig> = appContext.settingsDataStore.data.map { prefs ->
-        ServerConfig(
-            baseUrl = prefs[Keys.BASE_URL].orEmpty(),
-            token = readToken(prefs),
-        )
-    }
+    val config: Flow<AgentConfig> = appContext.settingsDataStore.data.map(::toConfig)
 
-    private fun readToken(prefs: Preferences): String {
-        val encrypted = prefs[Keys.TOKEN_ENCRYPTED]
-        if (encrypted != null) return cipher.decrypt(encrypted)
-        // Legacy plaintext value, migrated by current() before it is used.
-        return prefs[Keys.TOKEN_LEGACY].orEmpty()
-    }
+    suspend fun current(): AgentConfig = toConfig(appContext.settingsDataStore.data.first())
 
-    suspend fun current(): ServerConfig {
+    /** Loads the saved values for [type], with defaults filled in for the form. */
+    suspend fun forProvider(type: LlmProviderType): AgentConfig {
         val prefs = appContext.settingsDataStore.data.first()
-        val encrypted = prefs[Keys.TOKEN_ENCRYPTED]
-        if (encrypted != null) {
-            return ServerConfig(
-                baseUrl = prefs[Keys.BASE_URL].orEmpty(),
-                token = cipher.decrypt(encrypted),
-            )
-        }
-
-        val legacy = prefs[Keys.TOKEN_LEGACY].orEmpty()
-        if (legacy.isNotEmpty()) {
-            // Best effort: if the keystore is unavailable, keep the legacy value
-            // so the user is not locked out; the next save encrypts it.
-            runCatching { cipher.encrypt(legacy) }.getOrNull()?.let { stored ->
-                appContext.settingsDataStore.edit { mutable ->
-                    mutable[Keys.TOKEN_ENCRYPTED] = stored
-                    mutable.remove(Keys.TOKEN_LEGACY)
-                }
-            }
-        }
-        return ServerConfig(
-            baseUrl = prefs[Keys.BASE_URL].orEmpty(),
-            token = legacy,
+        return AgentConfig(
+            provider = type,
+            apiKey = readApiKey(prefs, type),
+            baseUrl = prefs[Keys.baseUrl(type)].orEmpty().trim().ifBlank { type.defaultBaseUrl },
+            model = prefs[Keys.model(type)].orEmpty().trim().ifBlank { type.defaultModel },
+            workspaceUri = prefs[Keys.WORKSPACE].orEmpty(),
         )
     }
 
-    suspend fun save(config: ServerConfig) {
-        val token = config.token.trim()
-        val encrypted = if (token.isEmpty()) "" else cipher.encrypt(token)
+    suspend fun save(config: AgentConfig) {
+        val apiKey = config.apiKey.trim()
+        val encrypted = if (apiKey.isEmpty()) "" else cipher.encrypt(apiKey)
         appContext.settingsDataStore.edit { prefs ->
-            prefs[Keys.BASE_URL] = config.normalizedBaseUrl
-            prefs[Keys.TOKEN_ENCRYPTED] = encrypted
-            prefs.remove(Keys.TOKEN_LEGACY)
+            prefs[Keys.PROVIDER] = config.provider.id
+            prefs[Keys.apiKey(config.provider)] = encrypted
+            prefs[Keys.baseUrl(config.provider)] = config.baseUrl.trim()
+            prefs[Keys.model(config.provider)] = config.model.trim()
+            prefs[Keys.WORKSPACE] = config.workspaceUri.trim()
         }
+    }
+
+    private fun toConfig(prefs: Preferences): AgentConfig {
+        val provider = LlmProviderType.fromId(prefs[Keys.PROVIDER])
+        return AgentConfig(
+            provider = provider,
+            apiKey = readApiKey(prefs, provider),
+            baseUrl = prefs[Keys.baseUrl(provider)].orEmpty(),
+            model = prefs[Keys.model(provider)].orEmpty(),
+            workspaceUri = prefs[Keys.WORKSPACE].orEmpty(),
+        )
+    }
+
+    private fun readApiKey(prefs: Preferences, type: LlmProviderType): String {
+        val encrypted = prefs[Keys.apiKey(type)].orEmpty()
+        return if (encrypted.isEmpty()) "" else cipher.decrypt(encrypted)
     }
 }

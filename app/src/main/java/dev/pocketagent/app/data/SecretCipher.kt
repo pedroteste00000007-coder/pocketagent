@@ -13,7 +13,7 @@ import javax.crypto.spec.GCMParameterSpec
  * AES/GCM key held by the Android Keystore. DataStore only ever receives the
  * Base64 of IV + ciphertext; the key material never leaves the keystore.
  */
-internal class TokenCipher {
+internal class SecretCipher {
 
     private val keyStore: KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
 
@@ -61,7 +61,7 @@ internal class TokenCipher {
 
     private companion object {
         const val KEYSTORE = "AndroidKeyStore"
-        const val ALIAS = "pocketagent_token"
+        const val ALIAS = "pocketagent_secrets"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val IV_LENGTH = 12
         const val TAG_BITS = 128

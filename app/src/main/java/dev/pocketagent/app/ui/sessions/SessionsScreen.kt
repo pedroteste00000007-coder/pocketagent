@@ -22,7 +22,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Forum
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -37,7 +36,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,13 +46,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import dev.pocketagent.app.data.api.SessionSummary
+import dev.pocketagent.app.data.model.DEFAULT_SESSION_TITLE
+import dev.pocketagent.app.data.model.Session
 import dev.pocketagent.app.ui.common.EmptyState
 import dev.pocketagent.app.ui.common.ErrorBanner
 import dev.pocketagent.app.ui.common.LoadingScreen
@@ -71,13 +68,16 @@ fun SessionsScreen(
     val container = rememberAppContainer()
     val vm: SessionsViewModel = viewModel(
         factory = viewModelFactory {
-            initializer { SessionsViewModel(container.api, container.settings) }
+            initializer {
+                SessionsViewModel(
+                    store = container.agentStore,
+                    orchestrator = container.orchestrator,
+                )
+            }
         },
     )
     val state by vm.state.collectAsStateWithLifecycle()
-    var pendingDelete by remember { mutableStateOf<SessionSummary?>(null) }
-
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.load() }
+    var pendingDelete by remember { mutableStateOf<Session?>(null) }
 
     LaunchedEffect(state.createdId) {
         val id = state.createdId
@@ -94,19 +94,14 @@ fun SessionsScreen(
                 title = {
                     Column {
                         Text("Sessões", style = MaterialTheme.typography.titleLarge)
-                        state.serverVersion?.let { version ->
-                            Text(
-                                text = "opencode $version",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        Text(
+                            text = "no aparelho",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 },
                 actions = {
-                    IconButton(onClick = vm::load) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Atualizar")
-                    }
                     IconButton(onClick = onOpenSettings) {
                         Icon(Icons.Rounded.Settings, contentDescription = "Configurações")
                     }
@@ -134,36 +129,30 @@ fun SessionsScreen(
             state.error?.let { message ->
                 ErrorBanner(
                     message = message,
-                    onRetry = vm::load,
                     onDismiss = vm::clearError,
                 )
             }
-            PullToRefreshBox(
-                isRefreshing = state.refreshing,
-                onRefresh = vm::load,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-            ) {
-                when {
-                    state.loading && state.sessions.isEmpty() -> LoadingScreen()
-                    state.sessions.isEmpty() && state.error == null -> EmptyState(
-                        icon = Icons.Rounded.Forum,
-                        title = "Nenhuma sessão ainda",
-                        message = "Crie uma sessão para começar a conversar com o agente.",
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    else -> LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(state.sessions, key = { it.id }) { session ->
-                            SessionRow(
-                                session = session,
-                                deleting = state.deletingId == session.id,
-                                onClick = { onOpenSession(session.id) },
-                                onDelete = { pendingDelete = session },
-                            )
-                        }
+            when {
+                state.loading && state.sessions.isEmpty() -> LoadingScreen()
+                state.sessions.isEmpty() && state.error == null -> EmptyState(
+                    icon = Icons.Rounded.Forum,
+                    title = "Nenhuma sessão ainda",
+                    message = "Crie uma sessão para começar a conversar com o agente.",
+                    modifier = Modifier.fillMaxSize(),
+                )
+                else -> LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(state.sessions, key = { it.id }) { session ->
+                        SessionRow(
+                            session = session,
+                            busy = session.id in state.runningIds,
+                            deleting = state.deletingId == session.id,
+                            onClick = { onOpenSession(session.id) },
+                            onDelete = { pendingDelete = session },
+                        )
                     }
                 }
             }
@@ -176,7 +165,10 @@ fun SessionsScreen(
             onDismissRequest = { pendingDelete = null },
             title = { Text("Excluir sessão?") },
             text = {
-                Text("\"${target.title.ifBlank { "Sem título" }}\" será removida do servidor.")
+                Text(
+                    "\"${target.title.ifBlank { DEFAULT_SESSION_TITLE }}\" será removida deste aparelho, " +
+                        "junto com o histórico de mensagens.",
+                )
             },
             confirmButton = {
                 TextButton(
@@ -195,7 +187,8 @@ fun SessionsScreen(
 
 @Composable
 private fun SessionRow(
-    session: SessionSummary,
+    session: Session,
+    busy: Boolean,
     deleting: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit,
@@ -211,31 +204,28 @@ private fun SessionRow(
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = session.title.ifBlank { "Sem título" },
+                    text = session.title.ifBlank { DEFAULT_SESSION_TITLE },
                     style = MaterialTheme.typography.titleSmall,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (session.busy) {
+                    if (busy) {
                         StatusDot(connected = true)
                         Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "executando",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(8.dp))
                     }
                     Text(
-                        text = formatRelativeTime(session.updated),
+                        text = formatRelativeTime(session.updatedAt),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    session.directory?.substringAfterLast('/')?.takeIf { it.isNotBlank() }?.let { name ->
-                        Text(
-                            text = "  ·  $name",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
                 }
             }
             Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
