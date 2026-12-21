@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -81,7 +82,11 @@ class WebToolsTest {
 
         tool.execute(args(headers, "{\"a\":1}"), context())
 
-        assertEquals("application/x-custom", receivedContentType)
+        // OkHttp appends `; charset=utf-8` to a String body whose MediaType has no charset.
+        val receivedType = receivedContentType
+            ?.toMediaTypeOrNull()
+            ?.let { "${it.type}/${it.subtype}" }
+        assertEquals("application/x-custom", receivedType)
         assertEquals("{\"a\":1}", receivedBody)
     }
 
